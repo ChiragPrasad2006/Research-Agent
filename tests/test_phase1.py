@@ -21,9 +21,11 @@ from evidencelens.config import (
     Settings,
 )
 from evidencelens.llm_client import (
+    DEFAULT_MAX_TOKENS,
     AsyncTokenBucket,
     HybridLLMClient,
     LLMResponseValidationError,
+    LLMTruncationError,
     LLMUsage,
     _is_retryable,
 )
@@ -440,23 +442,26 @@ async def test_client_routing_and_nemotron_defaults(monkeypatch) -> None:
 
     models = [call["model"] for call in calls]
     assert models == [
-        "nvidia_nim/minimaxai/minimax-m3.1-flash",
-        "nvidia_nim/nvidia/nemotron-3-super-120b-a12b",
+        "nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
         "openrouter/deepseek/deepseek-v4.1-flash-1214",
         "openrouter/deepseek/deepseek-v4.1-flash-1214",
     ]
 
-    # Advocate (NIM, non-Nemotron): no injected sampling params.
-    assert "temperature" not in calls[0]
-    assert "top_p" not in calls[0]
+    # All calls set explicit max_tokens so reasoning tokens don't starve JSON.
+    assert all(call["max_tokens"] == DEFAULT_MAX_TOKENS for call in calls)
 
-    # Skeptic (Nemotron 3 Super): default sampling params injected.
-    assert calls[1]["temperature"] == 1.0
-    assert calls[1]["top_p"] == 0.95
+    # Advocate (Nemotron 3.5 Lightning): thinking disabled.
+    assert calls[0]["extra_body"] == {
+        "chat_template_kwargs": {"enable_thinking": False}
+    }
 
-    # OpenRouter models: no NIM sampling injection.
-    assert "temperature" not in calls[2]
-    assert "top_p" not in calls[3]
+    # Skeptic (Nemotron 3.5 Super VL): low reasoning effort.
+    assert calls[1]["extra_body"] == {"reasoning_effort": "low"}
+
+    # OpenRouter models: no NIM extra_body injection.
+    assert "extra_body" not in calls[2]
+    assert "extra_body" not in calls[3]
 
     with pytest.raises(ValueError):
         client.model_for_role("unknown-role")
@@ -490,10 +495,11 @@ async def test_nemotron_sampling_can_be_overridden(monkeypatch) -> None:
         "s",
         "u",
         TinyAnswer,
-        sampling_overrides={"temperature": 0.2},
+        sampling_overrides={"temperature": 0.2, "max_tokens": 1024},
     )
     assert calls[0]["temperature"] == 0.2
-    assert calls[0]["top_p"] == 0.95
+    assert calls[0]["max_tokens"] == 1024
+    assert calls[0]["extra_body"] == {"reasoning_effort": "low"}
 
 
 async def test_code_fences_are_stripped(monkeypatch) -> None:
@@ -604,7 +610,7 @@ def test_api_keys_are_passed_from_settings() -> None:
     )
     client = HybridLLMClient(settings)
 
-    nim_kwargs = client._provider_kwargs("nvidia_nim/minimaxai/minimax-m3.1-flash")
+    nim_kwargs = client._provider_kwargs(ADVOCATE_MODEL_ID)
     or_kwargs = client._provider_kwargs(
         "openrouter/deepseek/deepseek-v4.1-flash-1214"
     )
@@ -735,3 +741,42 @@ def test_provider_kwargs_base_and_empty_secret() -> None:
     assert nim_kwargs["api_base"] == "https://nim.example/v1"
     assert or_kwargs["api_base"] == "https://or.example/v1"
     assert client._provider_kwargs("other/model") == {}
+
+
+async def test_truncated_response_is_retried_and_raises_on_exhaustion(monkeypatch) -> None:
+    truncated = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="length",
+                message=SimpleNamespace(content=None),
+            )
+        ],
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=8),
+    )
+    calls = 0
+
+    async def recover(**kwargs: Any):
+        nonlocal calls
+        calls += 1
+        return truncated if calls == 1 else fake_response('{"answer": "ok"}')
+
+    monkeypatch.setattr(litellm, "acompletion", recover)
+    client = HybridLLMClient(make_settings(max_retries=2), retry_base_delay=0.001)
+
+    result, _ = await client.complete_structured("skeptic", "s", "u", TinyAnswer)
+    assert result.answer == "ok"
+    assert calls == 2
+
+    calls = 0
+
+    async def always_truncated(**kwargs: Any):
+        nonlocal calls
+        calls += 1
+        return truncated
+
+    monkeypatch.setattr(litellm, "acompletion", always_truncated)
+    client = HybridLLMClient(make_settings(max_retries=1), retry_base_delay=0.001)
+
+    with pytest.raises(LLMTruncationError, match="length"):
+        await client.complete_structured("skeptic", "s", "u", TinyAnswer)
+    assert calls == 2

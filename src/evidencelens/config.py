@@ -8,8 +8,8 @@ from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Locked LiteLLM model IDs for each role.
-ADVOCATE_MODEL_ID = "nvidia_nim/minimaxai/minimax-m3.1-flash"
-SKEPTIC_MODEL_ID = "nvidia_nim/nvidia/nemotron-3-super-120b-a12b"
+ADVOCATE_MODEL_ID = "nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b"
+SKEPTIC_MODEL_ID = "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b"
 FRAMER_MODEL_ID = "openrouter/deepseek/deepseek-v4.1-flash-1214"
 JUDGE_MODEL_ID = "openrouter/deepseek/deepseek-v4.1-flash-1214"
 

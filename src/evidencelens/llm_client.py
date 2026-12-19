@@ -17,9 +17,15 @@ from evidencelens.config import Settings
 
 T = TypeVar("T", bound=BaseModel)
 
-NEMOTRON_MODEL_FRAGMENT = "nemotron-3-super"
 NIM_PREFIX = "nvidia_nim/"
 OPENROUTER_PREFIX = "openrouter/"
+DEFAULT_MAX_TOKENS = 4096
+
+# Per-model extra_body defaults so reasoning tokens never starve JSON output.
+_MODEL_EXTRA_BODY: dict[str, dict[str, Any]] = {
+    "nemotron-3.5-lightning": {"chat_template_kwargs": {"enable_thinking": False}},
+    "nemotron-3.5-super-vl": {"reasoning_effort": "low"},
+}
 
 _FENCE_RE = re.compile(
     r"^```[a-zA-Z0-9_-]*\s*\n?(?P<body>.*?)\n?```$", re.DOTALL
@@ -27,9 +33,24 @@ _FENCE_RE = re.compile(
 _ANY_FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*\s*\n?(?P<body>.*?)```", re.DOTALL)
 _STATUS_429_RE = re.compile(r"\b429\b")
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+class LLMResponseValidationError(ValueError):
+    """Raised when the model output fails schema validation after one repair."""
+
+    def __init__(self, message: str, *, raw_content: str | None = None) -> None:
+        super().__init__(message)
+        self.raw_content = raw_content
+
+
+class LLMTruncationError(RuntimeError):
+    """Raised when the response hits finish_reason='length' with no content."""
+
+
 _RETRYABLE_TYPES: tuple[type[BaseException], ...] = tuple(
     t
     for t in (
+        LLMTruncationError,
         TimeoutError,
         ConnectionError,
         asyncio.TimeoutError,
@@ -46,14 +67,6 @@ _RETRYABLE_TYPES: tuple[type[BaseException], ...] = tuple(
     )
     if isinstance(t, type) and issubclass(t, BaseException)
 )
-
-
-class LLMResponseValidationError(ValueError):
-    """Raised when the model output fails schema validation after one repair."""
-
-    def __init__(self, message: str, *, raw_content: str | None = None) -> None:
-        super().__init__(message)
-        self.raw_content = raw_content
 
 
 class LLMUsage(BaseModel):
@@ -157,10 +170,12 @@ class HybridLLMClient:
     def _sampling_params(
         self, model: str, overrides: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        sampling: dict[str, Any] = {}
-        if NEMOTRON_MODEL_FRAGMENT in model.lower():
-            sampling["temperature"] = 1.0
-            sampling["top_p"] = 0.95
+        sampling: dict[str, Any] = {"max_tokens": DEFAULT_MAX_TOKENS}
+        lowered = model.lower()
+        for fragment, extra_body in _MODEL_EXTRA_BODY.items():
+            if fragment in lowered:
+                sampling["extra_body"] = extra_body
+                break
         if overrides:
             sampling.update(overrides)
         return sampling
@@ -199,7 +214,13 @@ class HybridLLMClient:
             if model.startswith(NIM_PREFIX):
                 await self._nim_bucket.acquire()
             try:
-                return await litellm.acompletion(**kwargs)
+                response = await litellm.acompletion(**kwargs)
+                if self._is_truncated(response):
+                    raise LLMTruncationError(
+                        f"Model {model!r} truncated output with "
+                        "finish_reason='length' and empty content"
+                    )
+                return response
             except Exception as exc:  # noqa: BLE001 - filtered below
                 if not _is_retryable(exc) or attempt >= self.settings.max_retries:
                     raise
@@ -271,6 +292,14 @@ class HybridLLMClient:
             _get_field(token_usage, "completion_tokens", 0) or 0
         )
         return response
+
+    @classmethod
+    def _is_truncated(cls, response: Any) -> bool:
+        choices = _get_field(response, "choices")
+        if not choices:
+            return False
+        finish_reason = _get_field(choices[0], "finish_reason")
+        return finish_reason == "length" and cls._extract_content(response) is None
 
     @staticmethod
     def _extract_content(response: Any) -> str | None:
