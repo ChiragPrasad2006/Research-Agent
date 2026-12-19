@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# EvidenceLens local data
+.env
+*.db
+*.db-wal
+*.db-shm
+.venv/
+__pycache__/
