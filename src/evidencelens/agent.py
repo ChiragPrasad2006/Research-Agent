@@ -200,7 +200,11 @@ def _initial_messages(
         f"Rubric criteria: {json.dumps(frame.rubric_criteria, ensure_ascii=False)}\n\n"
         "Use search_web to find sources and fetch_page to read the most "
         "relevant pages. Prefer primary sources. Keep exact wording for "
-        "quotes you may use."
+        "quotes you may use.\n\n"
+        "RULE: After search_web, call fetch_page on the strongest URLs "
+        "before finalizing. Copy every exact_excerpt verbatim from fetched "
+        "page text. Claims based only on search snippets are rejected by the "
+        "deterministic verifier."
     )
     return [
         {"role": "system", "content": system_prompt},
@@ -225,7 +229,9 @@ def _finalization_prompts(
         "Every claim must include a verbatim exact_excerpt copied from a "
         "fetched page, with its source_url, retrieved_at ISO timestamp, and "
         "source_tier. Do not invent quotes or sources. If evidence is limited, "
-        "say so in acknowledged_limitations."
+        "say so in acknowledged_limitations. Only include claims whose "
+        "exact_excerpt is copied verbatim from fetch_page results; "
+        "snippet-only claims are rejected by the deterministic verifier."
     )
     schema = json.dumps(ArgumentBrief.model_json_schema(), ensure_ascii=False)
     observations: list[dict[str, Any]] = []
