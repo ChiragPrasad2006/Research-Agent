@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import random
 import re
 import time
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import litellm
 from litellm import exceptions as litellm_exceptions
@@ -16,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from evidencelens.config import Settings
 
 T = TypeVar("T", bound=BaseModel)
+Role = Literal["advocate", "skeptic", "framer", "judge"]
 
 NIM_PREFIX = "nvidia_nim/"
 OPENROUTER_PREFIX = "openrouter/"
@@ -78,6 +80,23 @@ class LLMUsage(BaseModel):
     latency_ms: float = 0.0
 
 
+class ToolCallRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    arguments_json: str
+
+
+class ToolTurnResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str | None
+    tool_calls: list[ToolCallRequest]
+    usage: LLMUsage
+    finish_reason: str | None
+
+
 class AsyncTokenBucket:
     """Space out calls to at least 60 / rpm seconds using a monotonic clock.
 
@@ -133,6 +152,16 @@ def _strip_code_fences(text: str) -> str:
     return stripped
 
 
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 class HybridLLMClient:
     """Route roles to their models with NIM rate limiting and retry logic."""
 
@@ -174,10 +203,16 @@ class HybridLLMClient:
         lowered = model.lower()
         for fragment, extra_body in _MODEL_EXTRA_BODY.items():
             if fragment in lowered:
-                sampling["extra_body"] = extra_body
+                sampling["extra_body"] = copy.deepcopy(extra_body)
                 break
         if overrides:
-            sampling.update(overrides)
+            for key, value in overrides.items():
+                if key == "extra_body" and isinstance(value, dict) and isinstance(
+                    sampling.get("extra_body"), dict
+                ):
+                    sampling["extra_body"] = _deep_merge(sampling["extra_body"], value)
+                else:
+                    sampling[key] = value
         return sampling
 
     def _provider_kwargs(self, model: str) -> dict[str, Any]:
@@ -202,10 +237,14 @@ class HybridLLMClient:
     async def _call_with_retries(
         self,
         model: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         sampling: dict[str, Any],
+        *,
+        tools: list[dict[str, Any]] | None = None,
     ) -> Any:
         kwargs: dict[str, Any] = {"model": model, "messages": messages}
+        if tools is not None:
+            kwargs["tools"] = tools
         kwargs.update(sampling)
         kwargs.update(self._provider_kwargs(model))
 
@@ -278,12 +317,16 @@ class HybridLLMClient:
     async def _timed_call(
         self,
         model: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         sampling: dict[str, Any],
         usage: LLMUsage,
+        *,
+        tools: list[dict[str, Any]] | None = None,
     ) -> Any:
         started = time.perf_counter()
-        response = await self._call_with_retries(model, messages, sampling)
+        response = await self._call_with_retries(
+            model, messages, sampling, tools=tools
+        )
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         usage.latency_ms += elapsed_ms
         token_usage = _get_field(response, "usage")
@@ -293,24 +336,109 @@ class HybridLLMClient:
         )
         return response
 
-    @classmethod
-    def _is_truncated(cls, response: Any) -> bool:
-        choices = _get_field(response, "choices")
-        if not choices:
-            return False
-        finish_reason = _get_field(choices[0], "finish_reason")
-        return finish_reason == "length" and cls._extract_content(response) is None
+    async def complete_with_tools(
+        self,
+        role: Role,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        sampling_overrides: dict[str, Any] | None = None,
+    ) -> ToolTurnResponse:
+        model = self.model_for_role(role)
+        sampling = self._sampling_params(model, sampling_overrides)
+        usage = LLMUsage(model=model)
+        response = await self._timed_call(
+            model, messages, sampling, usage, tools=tools
+        )
+        choice = self._first_choice(response)
+        finish_reason_raw = (
+            _get_field(choice, "finish_reason") if choice is not None else None
+        )
+        finish_reason = (
+            str(finish_reason_raw) if finish_reason_raw is not None else None
+        )
+        content = self._extract_content(response)
+        tool_calls = self._extract_tool_calls(response)
+        if finish_reason == "length" and not content and not tool_calls:
+            raise LLMTruncationError(
+                f"Model {model!r} truncated output with "
+                "finish_reason='length' and neither content nor tool_calls"
+            )
+        return ToolTurnResponse(
+            content=content,
+            tool_calls=tool_calls,
+            usage=usage,
+            finish_reason=finish_reason,
+        )
 
     @staticmethod
-    def _extract_content(response: Any) -> str | None:
+    def _first_choice(response: Any) -> Any:
         choices = _get_field(response, "choices")
         if not choices:
             return None
-        message = _get_field(choices[0], "message")
+        try:
+            return choices[0]
+        except (IndexError, KeyError, TypeError):
+            return None
+
+    @classmethod
+    def _raw_tool_calls(cls, response: Any) -> list[Any]:
+        choice = cls._first_choice(response)
+        if choice is None:
+            return []
+        message = _get_field(choice, "message")
+        raw = _get_field(message, "tool_calls")
+        if not raw:
+            return []
+        return list(raw) if isinstance(raw, (list, tuple)) else [raw]
+
+    @classmethod
+    def _is_truncated(cls, response: Any) -> bool:
+        choice = cls._first_choice(response)
+        if choice is None:
+            return False
+        finish_reason = _get_field(choice, "finish_reason")
+        if finish_reason != "length":
+            return False
+        return not cls._extract_content(response) and not cls._raw_tool_calls(
+            response
+        )
+
+    @staticmethod
+    def _extract_content(response: Any) -> str | None:
+        choice = HybridLLMClient._first_choice(response)
+        if choice is None:
+            return None
+        message = _get_field(choice, "message")
         content = _get_field(message, "content")
         if content is not None and not isinstance(content, str):
             content = str(content)
         return content
+
+    @classmethod
+    def _extract_tool_calls(cls, response: Any) -> list[ToolCallRequest]:
+        parsed: list[ToolCallRequest] = []
+        for idx, raw_call in enumerate(cls._raw_tool_calls(response)):
+            call_id_raw = _get_field(raw_call, "id")
+            call_id = str(call_id_raw) if call_id_raw else f"call_{idx}"
+            function = _get_field(raw_call, "function")
+            if function is None:
+                function = raw_call
+            name = _get_field(function, "name")
+            arguments = _get_field(function, "arguments")
+            if isinstance(arguments, str):
+                arguments_json = arguments
+            elif arguments is None:
+                arguments_json = "{}"
+            else:
+                arguments_json = json.dumps(arguments)
+            parsed.append(
+                ToolCallRequest(
+                    id=call_id,
+                    name=str(name or ""),
+                    arguments_json=arguments_json,
+                )
+            )
+        return parsed
 
     @staticmethod
     def _parse(content: str | None, response_model: type[T]) -> T:

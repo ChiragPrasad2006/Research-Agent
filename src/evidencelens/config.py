@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -26,8 +27,11 @@ class Settings(BaseSettings):
 
     nvidia_nim_api_key: SecretStr | None = None
     openrouter_api_key: SecretStr | None = None
+    exa_api_key: SecretStr | None = None
+    tavily_api_key: SecretStr | None = None
     nvidia_nim_api_base: str | None = None
     openrouter_api_base: str | None = None
+    search_provider: Literal["auto", "exa", "tavily"] = "auto"
 
     advocate_model: str = ADVOCATE_MODEL_ID
     skeptic_model: str = SKEPTIC_MODEL_ID
@@ -37,6 +41,9 @@ class Settings(BaseSettings):
     nim_rpm_limit: int = Field(default=32, ge=1)
     max_agent_steps: int = Field(default=3, ge=1)
     max_retries: int = Field(default=3, ge=0)
+    fetch_timeout_seconds: float = Field(default=15.0, gt=0)
+    fetch_max_chars: int = Field(default=12000, ge=1)
+    fetch_max_bytes: int = Field(default=2_000_000, ge=1)
     db_path: str = "evidencelens.db"
 
 
