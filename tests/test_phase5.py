@@ -1857,3 +1857,59 @@ async def test_agent_coerces_string_limitations_and_guards_empty_fetch(
     assert result.brief.acknowledged_limitations == [
         "Only a plain string returned."
     ]
+
+
+async def test_llm_client_raw_decode_handles_trailing_and_leading_prose(
+    monkeypatch,
+) -> None:
+    calls = 0
+    payload = (
+        "Here is the JSON result:\n"
+        + json.dumps(
+            {
+                "side": "PRO",
+                "model_used": ADVOCATE_MODEL_ID,
+                "claims": [],
+                "strongest_point": "Fast.",
+                "acknowledged_limitations": [],
+            }
+        )
+        + '"}] trailing commentary'
+    )
+
+    async def fake_acompletion(**kwargs: Any):
+        nonlocal calls
+        calls += 1
+        return structured_response(payload, 20, 10)
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    client = HybridLLMClient(make_settings())
+    brief, _usage = await client.complete_structured(
+        "advocate", "sys", "usr", ArgumentBrief
+    )
+    assert calls == 1
+    assert brief.strongest_point == "Fast."
+
+
+async def test_llm_client_broken_json_still_triggers_repair_and_labels_brief(
+    monkeypatch,
+) -> None:
+    from evidencelens.agent import _AgentBriefResponse
+    from evidencelens.llm_client import LLMResponseValidationError
+
+    calls = 0
+
+    async def fake_acompletion(**kwargs: Any):
+        nonlocal calls
+        calls += 1
+        return structured_response('{"side": "PRO", "truncated":', 20, 10)
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    client = HybridLLMClient(make_settings())
+    with pytest.raises(LLMResponseValidationError) as exc_info:
+        await client.complete_structured(
+            "advocate", "sys", "usr", _AgentBriefResponse
+        )
+    assert calls == 2
+    assert "Model output for ArgumentBrief failed" in str(exc_info.value)
+    assert "_AgentBriefResponse" not in str(exc_info.value)

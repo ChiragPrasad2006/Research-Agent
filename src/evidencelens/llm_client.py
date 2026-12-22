@@ -312,8 +312,9 @@ class HybridLLMClient:
             try:
                 return self._parse(repaired_content, response_model), usage
             except ValidationError as second_error:
+                label = response_model.model_config.get("title") or response_model.__name__
                 raise LLMResponseValidationError(
-                    f"Model output for {response_model.__name__} failed "
+                    f"Model output for {label} failed "
                     f"validation after 1 repair call: {second_error}",
                     raw_content=repaired_content,
                 ) from second_error
@@ -446,7 +447,22 @@ class HybridLLMClient:
 
     @staticmethod
     def _parse(content: str | None, response_model: type[T]) -> T:
-        return response_model.model_validate_json(_strip_code_fences(content or ""))
+        cleaned = _strip_code_fences(content or "")
+        try:
+            return response_model.model_validate_json(cleaned)
+        except ValidationError as exc:
+            if not any(err.get("type") == "json_invalid" for err in exc.errors()):
+                raise
+            start = cleaned.find("{")
+            if start == -1:
+                raise
+            try:
+                obj, _ = json.JSONDecoder().raw_decode(cleaned, start)
+            except json.JSONDecodeError:
+                raise exc from None
+            if not isinstance(obj, dict):
+                raise
+            return response_model.model_validate(obj)
 
     @staticmethod
     def _repair_prompt(

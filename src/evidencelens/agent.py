@@ -25,6 +25,8 @@ MAX_SYNTHESIS_TOTAL_CHARS = 24_000
 class _AgentBriefResponse(ArgumentBrief):
     """LLM boundary wrapper that coerces a bare-string limitations field into a list."""
 
+    model_config = ConfigDict(extra="forbid", title="ArgumentBrief")
+
     @field_validator("acknowledged_limitations", mode="before")
     @classmethod
     def _coerce_string_to_list(cls, value: Any) -> Any:
