@@ -7,7 +7,7 @@ import json
 import time
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from evidencelens.llm_client import (
     HybridLLMClient,
@@ -20,6 +20,18 @@ from evidencelens.tools.web import WEB_TOOL_SCHEMAS, FetchedPage, WebToolkit
 
 MAX_SYNTHESIS_PAGE_CHARS = 4_000
 MAX_SYNTHESIS_TOTAL_CHARS = 24_000
+
+
+class _AgentBriefResponse(ArgumentBrief):
+    """LLM boundary wrapper that coerces a bare-string limitations field into a list."""
+
+    @field_validator("acknowledged_limitations", mode="before")
+    @classmethod
+    def _coerce_string_to_list(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            text = value.strip()
+            return [text] if text else []
+        return value
 
 
 class ToolTraceEntry(BaseModel):
@@ -202,12 +214,20 @@ def _initial_messages(
         f"Thesis to investigate: {thesis}\n"
         f"Rubric criteria: {json.dumps(frame.rubric_criteria, ensure_ascii=False)}\n\n"
         "Use search_web to find sources and fetch_page to read the most "
-        "relevant pages. Prefer primary sources. Keep exact wording for "
-        "quotes you may use.\n\n"
+        "relevant pages.\n\n"
+        "SEARCH STRATEGY: Prioritize Tier-1 primary technical sources in "
+        "search_web queries before blogs or secondary commentary. Tier-1 "
+        "primary sources include official documentation (docs.* sites), "
+        "PEPs/RFCs, GitHub repositories and issues, and raw benchmark data.\n\n"
         "RULE: After search_web, call fetch_page on the strongest URLs "
-        "before finalizing. Copy every exact_excerpt verbatim from fetched "
-        "page text with no Markdown backticks or reformatting. Claims based "
-        "only on search snippets are rejected by the deterministic verifier."
+        "before finalizing. NEVER cite a URL in the final brief unless you "
+        "fetched that exact URL with fetch_page. Copy every exact_excerpt as "
+        "a raw, contiguous 30-200 character substring straight from the "
+        "fetched page text. Do not paraphrase, add ellipses, insert transcript "
+        "timestamps, or reformat quotes with Markdown backticks, bullet "
+        "prefixes, surrounding quotes, or added punctuation. Claims based "
+        "only on search snippets or unfetched URLs are rejected by the "
+        "deterministic verifier."
     )
     return [
         {"role": "system", "content": system_prompt},
@@ -264,17 +284,26 @@ def _finalization_prompts(
         f"side must be '{side}'. model_used must be '{expected_model}'. "
         "Every claim must include a verbatim exact_excerpt copied "
         "character-for-character from a fetched page's text field, with its "
-        "source_url, retrieved_at ISO timestamp, and source_tier. Do not "
+        "source_url, retrieved_at ISO timestamp, and source_tier. Prefer "
+        "TIER_1_PRIMARY sources (official documentation, PEPs/RFCs, GitHub "
+        "repositories and issues, raw benchmark data) over blogs or secondary "
+        "commentary when the fetched pages support the thesis. Do not "
         "invent quotes or sources. If evidence is limited, say so in "
-        "acknowledged_limitations. "
+        "acknowledged_limitations (MUST be a JSON array of strings, or [] if "
+        "none — never a plain string). "
         "STRICT CITATION RULES: "
         "1. Cite ONLY URLs listed in 'Allowed fetched URLs' (returned by "
         "fetch_page). "
         "2. NEVER cite search-result snippets or unfetched URLs — they are "
         "rejected by the deterministic verifier. "
         "3. NEVER add Markdown backticks, surrounding quotes, bullet "
-        "prefixes, ellipses, or reformatting inside exact_excerpt; copy "
-        "plain contiguous substrings straight from the fetched page's text."
+        "prefixes, ellipses, transcript timestamps, or reformatting inside "
+        "exact_excerpt; copy plain contiguous substrings straight from the "
+        "fetched page's text. "
+        "4. Every exact_excerpt MUST be a raw, contiguous 30-200 character "
+        "substring copied character-for-character from one fetched page's "
+        "text field; do not paraphrase, join separate passages, or add or "
+        "remove punctuation."
     )
     schema = json.dumps(ArgumentBrief.model_json_schema(), ensure_ascii=False)
     observations: list[dict[str, Any]] = []
@@ -293,6 +322,12 @@ def _finalization_prompts(
             continue
         observations.append({"tool": message.get("name"), "result": parsed})
     unique_pages, allowed_urls = _cap_fetched_pages(fetched_pages)
+    empty_fetch_note = (
+        "\nIMPORTANT: No pages were fetched successfully. Return claims: [] "
+        "and record the fetch failures in acknowledged_limitations.\n"
+        if not allowed_urls
+        else ""
+    )
     user_prompt = (
         f"Research question: {frame.query}\n"
         f"Side: {side}\n"
@@ -308,6 +343,7 @@ def _finalization_prompts(
         f"{json.dumps(unique_pages, ensure_ascii=False, default=str)}\n\n"
         "ArgumentBrief JSON schema:\n"
         f"{schema}\n\n"
+        f"{empty_fetch_note}"
         "Write the final ArgumentBrief for this side."
     )
     return system_prompt, user_prompt
@@ -391,13 +427,14 @@ async def run_research_agent(
     synthesis_overrides: dict[str, Any] | None = None
     if "nemotron-3.5-super-vl" in expected_model.lower():
         synthesis_overrides = {"extra_body": {"reasoning_effort": "none"}}
-    brief, final_usage = await client.complete_structured(
+    raw_brief, final_usage = await client.complete_structured(
         role=role,
         system_prompt=system_prompt,
         user_prompt=user_prompt,
-        response_model=ArgumentBrief,
+        response_model=_AgentBriefResponse,
         sampling_overrides=synthesis_overrides,
     )
+    brief = ArgumentBrief.model_validate(raw_brief.model_dump())
     _accumulate_usage(total_usage, final_usage)
 
     if brief.side != expected_side:

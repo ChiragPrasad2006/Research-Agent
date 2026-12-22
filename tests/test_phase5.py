@@ -1671,3 +1671,189 @@ def test_cli_eval_writes_reports(tmp_path) -> None:
     assert "# EvidenceLens Evaluation Report" in markdown
     assert "c1" in markdown
     assert "Question?" in markdown
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 hardening: partial Debate errors, agent prompts, model override
+# ---------------------------------------------------------------------------
+
+
+async def test_eval_suite_surfaces_partial_debate_errors_in_metrics_and_markdown(
+    monkeypatch,
+) -> None:
+    case = EvalCase(
+        case_id="c1",
+        query="Question?",
+        category="test",
+        expected_debatable=True,
+    )
+
+    async def fake_baseline(query, client, toolkit, **kwargs):
+        return baseline_stub()
+
+    async def fake_pipeline(
+        query, *, mode, client, toolkit, storage=None, **kwargs
+    ):
+        stub = pipeline_stub()
+        stub.pro_error = "RuntimeError: pro timed out"
+        stub.con_error = "RuntimeError: con output invalid"
+        stub.cross_exam = CrossExamResult(
+            pro_critique=None,
+            con_critique=None,
+            errors={
+                "PRO": "RuntimeError: cross pro failed",
+                "CON": "RuntimeError: cross con failed",
+            },
+            total_usage=LLMUsage(model="cross-exam"),
+        )
+        return stub
+
+    monkeypatch.setattr(
+        eval_runner_module, "run_baseline_research", fake_baseline
+    )
+    monkeypatch.setattr(
+        eval_runner_module, "run_full_research_pipeline", fake_pipeline
+    )
+    client, toolkit = make_client_and_toolkit(monkeypatch)
+
+    report = await run_eval_suite([case], client, toolkit)
+
+    debate = report.comparisons[0].debate
+    assert debate.error is not None
+    assert "pro_error: RuntimeError: pro timed out" in debate.error
+    assert "con_error: RuntimeError: con output invalid" in debate.error
+    assert "cross_exam_pro_error: RuntimeError: cross pro failed" in debate.error
+    assert "cross_exam_con_error: RuntimeError: cross con failed" in debate.error
+    # Metrics and verdict stay intact when only partial errors occur.
+    assert debate.submitted_claims == 3
+    assert debate.verified_claims == 2
+    assert report.comparisons[0].verdict_outcome == "PRO"
+    assert report.baseline_summary.cases_succeeded == 1
+    assert report.debate_summary.cases_succeeded == 0
+
+    markdown = render_eval_markdown(report)
+    assert "debate: pro_error: RuntimeError: pro timed out" in markdown
+    assert "con_error: RuntimeError: con output invalid" in markdown
+    assert "cross_exam_pro_error: RuntimeError: cross pro failed" in markdown
+    assert "| Avg unsupported claim rate | 0.33 | n/a |" in markdown
+    assert "| Avg latency (ms) | 123.0 | n/a |" in markdown
+
+
+def test_agent_prompts_require_primary_sources_and_raw_bounded_excerpts() -> None:
+    from evidencelens.agent import _finalization_prompts, _initial_messages
+    from evidencelens.tools.web import FetchedPage
+
+    frame = make_frame()
+    fetched = {
+        PRO_URL: FetchedPage(
+            url=PRO_URL,
+            final_url=PRO_URL,
+            title="Pro guide",
+            text=PRO_TEXT,
+            published_at="2025-01-01",
+            retrieved_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            char_count=len(PRO_TEXT),
+            truncated=False,
+        )
+    }
+    for role, side, thesis, model in (
+        ("advocate", "PRO", frame.pro_thesis, ADVOCATE_MODEL_ID),
+        ("skeptic", "CON", frame.con_thesis, SKEPTIC_MODEL_ID),
+    ):
+        messages = _initial_messages(role, frame, side, thesis)
+        tool_prompt = "\n".join(str(message["content"]) for message in messages)
+        assert "Tier-1 primary technical sources" in tool_prompt
+        assert "before blogs" in tool_prompt
+        assert "official documentation" in tool_prompt
+        assert "PEPs/RFCs" in tool_prompt
+        assert "GitHub repositories and issues" in tool_prompt
+        assert "raw benchmark data" in tool_prompt
+        assert "30-200 character substring" in tool_prompt
+        assert "Do not paraphrase" in tool_prompt
+        assert "ellipses" in tool_prompt
+        assert "NEVER cite a URL in the final brief unless you" in tool_prompt
+
+        system_prompt, user_prompt = _finalization_prompts(
+            role, frame, side, model, [], fetched
+        )
+        final_prompt = f"{system_prompt}\n{user_prompt}"
+        assert "TIER_1_PRIMARY sources" in system_prompt
+        assert "Markdown backticks" in system_prompt
+        assert "raw, contiguous 30-200 character" in system_prompt
+        assert "do not paraphrase" in system_prompt
+        assert "transcript timestamps" in system_prompt
+        assert "Allowed fetched URLs" in final_prompt
+        assert PRO_URL in final_prompt
+
+
+def test_advocate_model_id_overrides_via_env_and_dotenv(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.delenv("ADVOCATE_MODEL", raising=False)
+    monkeypatch.delenv("ADVOCATE_MODEL_ID", raising=False)
+    assert Settings(_env_file=None).advocate_model == ADVOCATE_MODEL_ID
+
+    override = "openrouter/example/advocate-override"
+    monkeypatch.setenv("ADVOCATE_MODEL_ID", override)
+    settings = Settings(_env_file=None)
+    assert settings.advocate_model == override
+    client = HybridLLMClient(settings)
+    assert client.model_for_role("advocate") == override
+    assert client.model_for_role("skeptic") == SKEPTIC_MODEL_ID
+
+    monkeypatch.delenv("ADVOCATE_MODEL_ID", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"ADVOCATE_MODEL_ID={override}\n", encoding="utf-8")
+    assert Settings(_env_file=str(env_file)).advocate_model == override
+
+    monkeypatch.setenv("ADVOCATE_MODEL", "legacy/advocate-override")
+    assert Settings(_env_file=None).advocate_model == "legacy/advocate-override"
+
+
+async def test_agent_coerces_string_limitations_and_guards_empty_fetch(
+    monkeypatch,
+) -> None:
+    from evidencelens.agent import _finalization_prompts, run_research_agent
+
+    # Phase 1 ArgumentBrief stays strict.
+    with pytest.raises(ValidationError):
+        ArgumentBrief(
+            side="CON",
+            model_used=SKEPTIC_MODEL_ID,
+            claims=[],
+            strongest_point="None.",
+            acknowledged_limitations="single string",  # type: ignore[arg-type]
+        )
+
+    _sys, empty_user = _finalization_prompts(
+        "skeptic", make_frame(), "CON", SKEPTIC_MODEL_ID, [], {}
+    )
+    assert "No pages were fetched successfully. Return claims: []" in empty_user
+    assert "JSON array of strings" in _sys
+
+    async def fake_acompletion(**kwargs: Any):
+        if "tools" in kwargs:
+            return make_tool_turn(
+                tool_calls=None, content="Done.", finish_reason="stop"
+            )
+        return structured_response(
+            json.dumps(
+                {
+                    "side": "CON",
+                    "model_used": SKEPTIC_MODEL_ID,
+                    "claims": [],
+                    "strongest_point": "No sources fetched.",
+                    "acknowledged_limitations": "Only a plain string returned.",
+                }
+            ),
+            20,
+            10,
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    client, toolkit = make_client_and_toolkit(monkeypatch)
+    result = await run_research_agent("skeptic", make_frame(), client, toolkit)
+    assert type(result.brief) is ArgumentBrief
+    assert result.brief.acknowledged_limitations == [
+        "Only a plain string returned."
+    ]

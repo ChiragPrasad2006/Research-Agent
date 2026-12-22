@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Locked LiteLLM model IDs for each role.
@@ -33,7 +33,11 @@ class Settings(BaseSettings):
     openrouter_api_base: str | None = None
     search_provider: Literal["auto", "exa", "tavily"] = "auto"
 
-    advocate_model: str = ADVOCATE_MODEL_ID
+    # Accept both ADVOCATE_MODEL and ADVOCATE_MODEL_ID from the environment/.env.
+    advocate_model: str = Field(
+        default=ADVOCATE_MODEL_ID,
+        validation_alias=AliasChoices("advocate_model", "advocate_model_id"),
+    )
     skeptic_model: str = SKEPTIC_MODEL_ID
     framer_model: str = FRAMER_MODEL_ID
     judge_model: str = JUDGE_MODEL_ID

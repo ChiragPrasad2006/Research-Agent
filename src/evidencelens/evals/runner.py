@@ -131,8 +131,39 @@ def _primary_from_brief(brief: Any) -> int:
     return len(urls)
 
 
+def _debate_error_summary(
+    result: FullPipelineResult, *, secrets: list[str] | None = None
+) -> str | None:
+    """Collect partial Debate failures so the report never hides them."""
+    parts: list[str] = []
+    for label in ("pro_error", "con_error"):
+        raw = getattr(result, label, None)
+        if raw:
+            parts.append(
+                f"{label}: {sanitize_error(str(raw), secrets=secrets)}"
+            )
+    cross_exam = getattr(result, "cross_exam", None)
+    errors = (
+        getattr(cross_exam, "errors", None)
+        if cross_exam is not None
+        else None
+    )
+    if isinstance(errors, dict):
+        for side in sorted(errors, key=str):
+            message = errors.get(side)
+            if message:
+                parts.append(
+                    f"cross_exam_{str(side).lower()}_error: "
+                    f"{sanitize_error(str(message), secrets=secrets)}"
+                )
+    return "; ".join(parts) if parts else None
+
+
 def _metrics_from_pipeline(
-    result: FullPipelineResult, *, storage: Storage | None = None
+    result: FullPipelineResult,
+    *,
+    storage: Storage | None = None,
+    error: str | None = None,
 ) -> SystemMetrics:
     gate = getattr(result, "gate_result", None)
     fast = getattr(result, "fast_result", None)
@@ -172,7 +203,7 @@ def _metrics_from_pipeline(
         prompt_tokens=int(usage.prompt_tokens),
         completion_tokens=int(usage.completion_tokens),
         estimated_cost_usd=cost,
-        error=None,
+        error=error,
     )
 
 
@@ -248,7 +279,9 @@ async def run_eval_suite(
                 storage=storage,
             )
             debate_metrics = _metrics_from_pipeline(
-                debate_result, storage=storage
+                debate_result,
+                storage=storage,
+                error=_debate_error_summary(debate_result, secrets=secrets),
             )
             frame = getattr(debate_result, "frame", None)
             if frame is not None:
@@ -292,6 +325,12 @@ def _md_cell(value: Any) -> str:
     return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
 
 
+def _fmt_avg(summary: EvalAggregate, value: float, decimals: int = 2) -> str:
+    if summary.cases_succeeded == 0 and summary.cases_total > 0:
+        return "n/a"
+    return f"{value:.{decimals}f}"
+
+
 def render_eval_markdown(report: EvalSuiteReport) -> str:
     """Render the evaluation report as a Markdown comparison for review."""
     base = report.baseline_summary
@@ -313,22 +352,22 @@ def render_eval_markdown(report: EvalSuiteReport) -> str:
         ),
         (
             "| Avg quote verification rate | "
-            f"{base.avg_quote_verification_rate:.2f} | "
-            f"{debate.avg_quote_verification_rate:.2f} |"
+            f"{_fmt_avg(base, base.avg_quote_verification_rate)} | "
+            f"{_fmt_avg(debate, debate.avg_quote_verification_rate)} |"
         ),
         (
             "| Avg unsupported claim rate | "
-            f"{base.avg_unsupported_claim_rate:.2f} | "
-            f"{debate.avg_unsupported_claim_rate:.2f} |"
+            f"{_fmt_avg(base, base.avg_unsupported_claim_rate)} | "
+            f"{_fmt_avg(debate, debate.avg_unsupported_claim_rate)} |"
         ),
         (
             "| Avg verified primary sources | "
-            f"{base.avg_primary_sources:.2f} | "
-            f"{debate.avg_primary_sources:.2f} |"
+            f"{_fmt_avg(base, base.avg_primary_sources)} | "
+            f"{_fmt_avg(debate, debate.avg_primary_sources)} |"
         ),
         (
-            f"| Avg latency (ms) | {base.avg_latency_ms:.1f} | "
-            f"{debate.avg_latency_ms:.1f} |"
+            f"| Avg latency (ms) | {_fmt_avg(base, base.avg_latency_ms, 1)} | "
+            f"{_fmt_avg(debate, debate.avg_latency_ms, 1)} |"
         ),
         (
             "| Total estimated cost (USD) | "
