@@ -242,7 +242,11 @@ class HybridLLMClient:
         *,
         tools: list[dict[str, Any]] | None = None,
     ) -> Any:
-        kwargs: dict[str, Any] = {"model": model, "messages": messages}
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "timeout": self.settings.request_timeout_seconds,
+        }
         if tools is not None:
             kwargs["tools"] = tools
         kwargs.update(sampling)

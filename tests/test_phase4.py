@@ -1668,3 +1668,106 @@ async def test_api_stream_cancels_pipeline_on_disconnect(
     assert started.is_set()
     await iterator.aclose()
     assert cancelled.is_set()
+
+
+async def test_llm_client_forwards_request_timeout(monkeypatch) -> None:
+    captured: list[dict[str, Any]] = []
+
+    async def fake_acompletion(**kwargs: Any):
+        captured.append(kwargs)
+        return structured_response(frame_json(), 10, 5)
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    assert make_settings().request_timeout_seconds == 90.0
+    client = HybridLLMClient(make_settings(request_timeout_seconds=42.5))
+    await client.complete_structured(
+        role="framer",
+        system_prompt="sys",
+        user_prompt="usr",
+        response_model=ResearchFrame,
+    )
+    assert captured[0]["timeout"] == 42.5
+
+
+def test_agent_finalization_caps_pages_lists_allowed_urls_and_bans_backticks() -> None:
+    from evidencelens.agent import (
+        MAX_SYNTHESIS_PAGE_CHARS,
+        MAX_SYNTHESIS_TOTAL_CHARS,
+        _cap_fetched_pages,
+        _finalization_prompts,
+    )
+
+    fetched: dict[str, FetchedPage] = {}
+    for idx in range(8):
+        url = f"https://docs.example.org/p{idx}"
+        text = f"P{idx}-" + ("x" * 10_000)
+        fetched[url] = FetchedPage(
+            url=url,
+            final_url=url,
+            title=f"Page {idx}",
+            text=text,
+            published_at="2025-01-01",
+            retrieved_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            char_count=len(text),
+            truncated=False,
+        )
+
+    capped, allowed_urls = _cap_fetched_pages(fetched)
+    assert all(len(p["text"]) <= MAX_SYNTHESIS_PAGE_CHARS for p in capped)
+    assert all(p["truncated"] is True for p in capped)
+    assert sum(len(p["text"]) for p in capped) == MAX_SYNTHESIS_TOTAL_CHARS
+    # Pages dropped when the total budget runs out are excluded from allowed URLs.
+    assert len(capped) == 6
+    assert len(allowed_urls) == 6
+    assert "https://docs.example.org/p6" not in allowed_urls
+    # Original FetchedPage objects stay unmutated for the deterministic gate.
+    assert len(fetched["https://docs.example.org/p0"].text) > MAX_SYNTHESIS_PAGE_CHARS
+    assert fetched["https://docs.example.org/p0"].truncated is False
+
+    system_prompt, user_prompt = _finalization_prompts(
+        "skeptic",
+        make_frame(),
+        "CON",
+        SKEPTIC_MODEL_ID,
+        [],
+        fetched,
+    )
+    assert "Allowed fetched URLs" in system_prompt
+    assert "search-result snippets" in system_prompt
+    assert "Markdown backticks" in system_prompt
+    assert "Allowed fetched URLs" in user_prompt
+    assert "https://docs.example.org/p0" in user_prompt
+    assert "https://docs.example.org/p6" not in user_prompt
+
+
+async def test_agent_skeptic_synthesis_sets_reasoning_effort_none(
+    monkeypatch,
+) -> None:
+    from evidencelens.agent import run_research_agent
+
+    calls: list[dict[str, Any]] = []
+
+    async def fake_acompletion(**kwargs: Any):
+        calls.append(kwargs)
+        if "tools" in kwargs:
+            return make_tool_turn(
+                tool_calls=None, content="Done.", finish_reason="stop"
+            )
+        return structured_response(
+            brief_payload(
+                side="CON",
+                model_used=SKEPTIC_MODEL_ID,
+                url=CON_URL,
+                excerpt=CON_TEXT,
+            ),
+            20,
+            10,
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    client, toolkit = make_client_and_toolkit(monkeypatch)
+    await run_research_agent("skeptic", make_frame(), client, toolkit, max_steps=1)
+    assert calls[0]["timeout"] == 90.0
+    assert calls[0]["extra_body"] == {"reasoning_effort": "low"}
+    assert calls[1]["timeout"] == 90.0
+    assert calls[1]["extra_body"] == {"reasoning_effort": "none"}

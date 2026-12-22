@@ -18,6 +18,9 @@ from evidencelens.schemas import ArgumentBrief, ResearchFrame
 from evidencelens.storage import EvidenceStore as Storage
 from evidencelens.tools.web import WEB_TOOL_SCHEMAS, FetchedPage, WebToolkit
 
+MAX_SYNTHESIS_PAGE_CHARS = 4_000
+MAX_SYNTHESIS_TOTAL_CHARS = 24_000
+
 
 class ToolTraceEntry(BaseModel):
     """One tool call attempt and its outcome."""
@@ -203,13 +206,46 @@ def _initial_messages(
         "quotes you may use.\n\n"
         "RULE: After search_web, call fetch_page on the strongest URLs "
         "before finalizing. Copy every exact_excerpt verbatim from fetched "
-        "page text. Claims based only on search snippets are rejected by the "
-        "deterministic verifier."
+        "page text with no Markdown backticks or reformatting. Claims based "
+        "only on search snippets are rejected by the deterministic verifier."
     )
     return [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
+
+
+def _cap_fetched_pages(
+    fetched_pages: dict[str, FetchedPage],
+    *,
+    max_page_chars: int = MAX_SYNTHESIS_PAGE_CHARS,
+    max_total_chars: int = MAX_SYNTHESIS_TOTAL_CHARS,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    seen_pages: set[int] = set()
+    unique_pages: list[dict[str, Any]] = []
+    allowed_urls: list[str] = []
+    seen_urls: set[str] = set()
+    remaining = max_total_chars
+
+    for page in fetched_pages.values():
+        if id(page) in seen_pages:
+            continue
+        seen_pages.add(id(page))
+        dumped = page.model_dump(mode="json")
+        text = str(dumped.get("text", ""))
+        budget = min(max_page_chars, max(remaining, 0))
+        if len(text) > budget:
+            dumped["text"] = text[:budget]
+            dumped["char_count"] = budget
+            dumped["truncated"] = True
+        remaining -= len(dumped["text"])
+        if dumped["text"] or max_total_chars == 0:
+            unique_pages.append(dumped)
+            for candidate in (page.final_url, page.url):
+                if candidate and candidate not in seen_urls:
+                    seen_urls.add(candidate)
+                    allowed_urls.append(candidate)
+    return unique_pages, allowed_urls
 
 
 def _finalization_prompts(
@@ -226,12 +262,19 @@ def _finalization_prompts(
         "ONLY one JSON object that matches the ArgumentBrief schema. Do not "
         "include markdown fences or extra text. "
         f"side must be '{side}'. model_used must be '{expected_model}'. "
-        "Every claim must include a verbatim exact_excerpt copied from a "
-        "fetched page, with its source_url, retrieved_at ISO timestamp, and "
-        "source_tier. Do not invent quotes or sources. If evidence is limited, "
-        "say so in acknowledged_limitations. Only include claims whose "
-        "exact_excerpt is copied verbatim from fetch_page results; "
-        "snippet-only claims are rejected by the deterministic verifier."
+        "Every claim must include a verbatim exact_excerpt copied "
+        "character-for-character from a fetched page's text field, with its "
+        "source_url, retrieved_at ISO timestamp, and source_tier. Do not "
+        "invent quotes or sources. If evidence is limited, say so in "
+        "acknowledged_limitations. "
+        "STRICT CITATION RULES: "
+        "1. Cite ONLY URLs listed in 'Allowed fetched URLs' (returned by "
+        "fetch_page). "
+        "2. NEVER cite search-result snippets or unfetched URLs — they are "
+        "rejected by the deterministic verifier. "
+        "3. NEVER add Markdown backticks, surrounding quotes, bullet "
+        "prefixes, ellipses, or reformatting inside exact_excerpt; copy "
+        "plain contiguous substrings straight from the fetched page's text."
     )
     schema = json.dumps(ArgumentBrief.model_json_schema(), ensure_ascii=False)
     observations: list[dict[str, Any]] = []
@@ -241,7 +284,7 @@ def _finalization_prompts(
             parsed: Any = json.loads(raw_content)
         except Exception:  # noqa: BLE001
             parsed = raw_content
-        # Full fetched page bodies are included once below to avoid duplicating 12k pages.
+        # Full fetched page bodies are included once below to avoid duplicating pages.
         if (
             message.get("name") == "fetch_page"
             and isinstance(parsed, dict)
@@ -249,21 +292,19 @@ def _finalization_prompts(
         ):
             continue
         observations.append({"tool": message.get("name"), "result": parsed})
-    seen_pages: set[int] = set()
-    unique_pages: list[dict[str, Any]] = []
-    for page in fetched_pages.values():
-        if id(page) in seen_pages:
-            continue
-        seen_pages.add(id(page))
-        unique_pages.append(page.model_dump(mode="json"))
+    unique_pages, allowed_urls = _cap_fetched_pages(fetched_pages)
     user_prompt = (
         f"Research question: {frame.query}\n"
         f"Side: {side}\n"
         f"Rubric criteria: {json.dumps(frame.rubric_criteria, ensure_ascii=False)}\n"
         f"Required model_used value: {expected_model}\n\n"
-        "Search results and tool errors:\n"
+        "Allowed fetched URLs (cite ONLY from this list; NEVER cite "
+        "search-result snippets or unfetched URLs):\n"
+        f"{json.dumps(allowed_urls, ensure_ascii=False)}\n\n"
+        "Search results and tool errors (for discovery context only — do NOT "
+        "copy excerpts from search snippets):\n"
         f"{json.dumps(observations, ensure_ascii=False, default=str)}\n\n"
-        "Fetched pages (deduplicated):\n"
+        "Fetched pages (deduplicated, capped for synthesis):\n"
         f"{json.dumps(unique_pages, ensure_ascii=False, default=str)}\n\n"
         "ArgumentBrief JSON schema:\n"
         f"{schema}\n\n"
@@ -347,11 +388,15 @@ async def run_research_agent(
     system_prompt, user_prompt = _finalization_prompts(
         role, frame, expected_side, expected_model, tool_messages, fetched_pages
     )
+    synthesis_overrides: dict[str, Any] | None = None
+    if "nemotron-3.5-super-vl" in expected_model.lower():
+        synthesis_overrides = {"extra_body": {"reasoning_effort": "none"}}
     brief, final_usage = await client.complete_structured(
         role=role,
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         response_model=ArgumentBrief,
+        sampling_overrides=synthesis_overrides,
     )
     _accumulate_usage(total_usage, final_usage)
 

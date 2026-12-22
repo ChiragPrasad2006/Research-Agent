@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     nim_rpm_limit: int = Field(default=32, ge=1)
     max_agent_steps: int = Field(default=3, ge=1)
     max_retries: int = Field(default=3, ge=0)
+    request_timeout_seconds: float = Field(default=90.0, gt=0)
     fetch_timeout_seconds: float = Field(default=15.0, gt=0)
     fetch_max_chars: int = Field(default=12000, ge=1)
     fetch_max_bytes: int = Field(default=2_000_000, ge=1)
