@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -136,12 +136,16 @@ async def run_cross_examination(
         system_prompt: str,
         user_prompt: str,
     ) -> tuple[CrossExamCritique, LLMUsage]:
+        resolved_model = client.model_for_role(role)
+        sampling_overrides: dict[str, Any] = {"max_tokens": 512}
+        if "nemotron-3.5-super-vl" in resolved_model.lower():
+            sampling_overrides["extra_body"] = {"reasoning_effort": "none"}
         critique, usage = await client.complete_structured(
             role=role,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             response_model=CrossExamCritique,
-            sampling_overrides={"max_tokens": 512},
+            sampling_overrides=sampling_overrides,
         )
         if critique.reviewer_side != reviewer_side:
             critique = critique.model_copy(

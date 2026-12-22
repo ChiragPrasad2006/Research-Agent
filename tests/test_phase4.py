@@ -1419,12 +1419,8 @@ async def test_judge_blinds_and_swaps_critiques_in_both_orientations(
         seen.add(side_a)
         _raw, payload = captured[-1]
         assert "reviewer_side" not in json.dumps(payload)
-        if side_a == "PRO":
-            assert payload["critique_of_brief_a"]["target_claim_ids"] == ["pro-c1"]
-            assert payload["critique_of_brief_b"]["target_claim_ids"] == ["con-c1"]
-        else:
-            assert payload["critique_of_brief_a"]["target_claim_ids"] == ["con-c1"]
-            assert payload["critique_of_brief_b"]["target_claim_ids"] == ["pro-c1"]
+        assert payload["critique_of_brief_a"]["target_claim_ids"] == ["A1"]
+        assert payload["critique_of_brief_b"]["target_claim_ids"] == ["B1"]
         if seen == {"PRO", "CON"}:
             break
     assert seen == {"PRO", "CON"}

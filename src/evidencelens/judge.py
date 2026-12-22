@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -74,10 +75,13 @@ _JUDGE_SYSTEM_PROMPT = (
 )
 
 
-def _claim_payload(brief: ArgumentBrief) -> list[dict[str, object]]:
+def _claim_payload(
+    brief: ArgumentBrief, id_map: dict[str, str] | None = None
+) -> list[dict[str, object]]:
+    mapping = id_map or {}
     return [
         {
-            "claim_id": claim.claim_id,
+            "claim_id": mapping.get(claim.claim_id, claim.claim_id),
             "claim_text": claim.claim_text,
             "source_url": claim.source_url,
             "exact_excerpt": claim.exact_excerpt,
@@ -90,25 +94,57 @@ def _claim_payload(brief: ArgumentBrief) -> list[dict[str, object]]:
     ]
 
 
+def _build_claim_id_map(
+    brief: ArgumentBrief, prefix: Literal["A", "B"]
+) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for index, claim in enumerate(brief.claims, start=1):
+        mapping.setdefault(claim.claim_id, f"{prefix}{index}")
+    return mapping
+
+
 def _blinded_brief_payload(
-    frame: ResearchFrame, side: Literal["PRO", "CON"], brief: ArgumentBrief
+    frame: ResearchFrame,
+    side: Literal["PRO", "CON"],
+    brief: ArgumentBrief,
+    id_map: dict[str, str] | None = None,
 ) -> dict[str, object]:
     thesis = frame.pro_thesis if side == "PRO" else frame.con_thesis
     return {
         "thesis": thesis,
         "strongest_point": brief.strongest_point,
         "acknowledged_limitations": list(brief.acknowledged_limitations),
-        "claims": _claim_payload(brief),
+        "claims": _claim_payload(brief, id_map),
     }
 
 
-def _critique_payload(critique: CrossExamCritique) -> dict[str, object]:
+def _critique_payload(
+    critique: CrossExamCritique, id_map: dict[str, str] | None = None
+) -> dict[str, object]:
+    mapping = id_map or {}
     return {
-        "target_claim_ids": list(critique.target_claim_ids),
+        "target_claim_ids": [
+            mapping.get(claim_id, claim_id)
+            for claim_id in critique.target_claim_ids
+        ],
         "methodology_flaws": list(critique.methodology_flaws),
         "source_quality_notes": list(critique.source_quality_notes),
         "summary": critique.summary,
     }
+
+
+_BLINDED_ID_RE = re.compile(r"\b([AB]\d+)\b")
+
+
+def _unblind_claim_reference(
+    value: str, reverse_claim_map: dict[str, str]
+) -> str:
+    if value in reverse_claim_map:
+        return reverse_claim_map[value]
+    return _BLINDED_ID_RE.sub(
+        lambda match: reverse_claim_map.get(match.group(1), match.group(1)),
+        value,
+    )
 
 
 def _build_user_prompt(
@@ -119,6 +155,8 @@ def _build_user_prompt(
     side_b: Literal["PRO", "CON"],
     verified_primary_source_count: int,
     rebuttals: CrossExamResult | None,
+    claim_map_a: dict[str, str],
+    claim_map_b: dict[str, str],
 ) -> str:
     brief_by_side = {"PRO": pro_brief, "CON": con_brief}
     critique_of_a: CrossExamCritique | None = None
@@ -139,18 +177,18 @@ def _build_user_prompt(
         "rubric_criteria": list(frame.rubric_criteria),
         "verified_primary_source_count": verified_primary_source_count,
         "brief_a": _blinded_brief_payload(
-            frame, side_a, brief_by_side[side_a]
+            frame, side_a, brief_by_side[side_a], claim_map_a
         ),
         "brief_b": _blinded_brief_payload(
-            frame, side_b, brief_by_side[side_b]
+            frame, side_b, brief_by_side[side_b], claim_map_b
         ),
         "critique_of_brief_a": (
-            _critique_payload(critique_of_a)
+            _critique_payload(critique_of_a, claim_map_a)
             if critique_of_a is not None
             else None
         ),
         "critique_of_brief_b": (
-            _critique_payload(critique_of_b)
+            _critique_payload(critique_of_b, claim_map_b)
             if critique_of_b is not None
             else None
         ),
@@ -174,6 +212,7 @@ def _unblind_verdict(
     side_a: Literal["PRO", "CON"],
     side_b: Literal["PRO", "CON"],
     verified_primary_source_count: int,
+    reverse_claim_map: dict[str, str],
 ) -> JudgeVerdict:
     if blinded.winner == "BRIEF_A":
         outcome = (
@@ -211,7 +250,10 @@ def _unblind_verdict(
         winning_side_summary=blinded.winning_side_summary,
         rubric_scores=rubric_scores,
         conditional_thresholds=list(blinded.conditional_thresholds),
-        rejected_claims=list(blinded.rejected_claims),
+        rejected_claims=[
+            _unblind_claim_reference(claim_id, reverse_claim_map)
+            for claim_id in blinded.rejected_claims
+        ],
         open_gaps=list(blinded.open_gaps),
         confidence=blinded.confidence,
     )
@@ -296,6 +338,18 @@ async def judge_debate(
         side_a = "CON"
         side_b = "PRO"
 
+    claim_map_a = _build_claim_id_map(
+        pro_brief if side_a == "PRO" else con_brief, "A"
+    )
+    claim_map_b = _build_claim_id_map(
+        pro_brief if side_b == "PRO" else con_brief, "B"
+    )
+    reverse_claim_map = {
+        blinded_id: original_id
+        for mapping in (claim_map_a, claim_map_b)
+        for original_id, blinded_id in mapping.items()
+    }
+
     base_prompt = _build_user_prompt(
         frame,
         pro_brief,
@@ -304,6 +358,8 @@ async def judge_debate(
         side_b,
         verified_primary_source_count,
         rebuttals,
+        claim_map_a,
+        claim_map_b,
     )
 
     user_prompt = base_prompt
@@ -324,6 +380,7 @@ async def judge_debate(
                 side_a,
                 side_b,
                 verified_primary_source_count,
+                reverse_claim_map,
             )
             break
         except ValidationError as exc:

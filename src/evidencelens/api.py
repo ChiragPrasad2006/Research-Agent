@@ -5,16 +5,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import sqlite3
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from evidencelens.config import Settings, get_settings
 from evidencelens.evidence_gate import GatedBrief
+from evidencelens.export import render_run_markdown
 from evidencelens.llm_client import HybridLLMClient, LLMUsage
 from evidencelens.pipeline import (
     FullPipelineResult,
@@ -288,5 +290,25 @@ def create_app(
             "run": record,
             "stage_outputs": stage_outputs,
         }
+
+    @app.get("/api/runs/{run_id}/export")
+    async def export_run(run_id: str) -> Any:
+        record = _read_run_record(resolved_storage, run_id)
+        if record is None:
+            return _error_response(404, "NOT_FOUND", "Run not found")
+        stage_outputs = resolved_storage.get_run_stages(run_id)
+        markdown = render_run_markdown(record, stage_outputs)
+        safe_run_id = re.sub(r"[^A-Za-z0-9._-]+", "_", run_id).strip("._")
+        if not safe_run_id:
+            safe_run_id = "run"
+        return PlainTextResponse(
+            markdown,
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="evidencelens-{safe_run_id}.md"'
+                )
+            },
+        )
 
     return app

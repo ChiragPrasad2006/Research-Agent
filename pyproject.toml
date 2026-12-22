@@ -18,6 +18,9 @@ dependencies = [
     "uvicorn>=0.29",
 ]
 
+[project.scripts]
+evidencelens = "evidencelens.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
