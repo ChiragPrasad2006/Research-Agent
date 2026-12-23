@@ -1,4 +1,4 @@
-# EvidenceLens
+# Evidence
 
 An evidence-driven adversarial research engine built in plain Python `asyncio` (no LangGraph or agent frameworks). Instead of summarizing the top search results, EvidenceLens splits debatable technical questions into opposing **Advocate (Pro)** and **Skeptic (Con)** investigations, strips unverified quotes deterministically in Python, and forces a blinded Judge to score both briefs against a rubric.
 
