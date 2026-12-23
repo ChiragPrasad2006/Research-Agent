@@ -229,3 +229,4 @@ __marimo__/
 *.db-shm
 .venv/
 __pycache__/
+outputs/
